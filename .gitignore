@@ -1,0 +1,7 @@
+# 运行时状态与备份文件（不上传）
+pb-state.json
+*.bak
+*.log
+node_modules/
+.DS_Store
+Thumbs.db

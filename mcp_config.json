@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "peripheral-battery": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server.mjs"
+      ]
+    }
+  }
+}
