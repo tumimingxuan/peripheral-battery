@@ -1,6 +1,6 @@
 {
   "name": "peripheral-battery",
   "displayName": "外设电量 · Peripheral Battery Card",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "独立外设电量卡片与可视化控制面板（方案 1A）：复用本机 dsh-peripheral-battery 的 daemon/JS 适配器与 Windows 原生 pnputil 蓝牙电量通道，读取 2.4G 与蓝牙外设电量；经原生 CDP 注入 Antigravity 左侧栏，并自带侧边可视化控制面板（管理设备显隐/改名/排序/新增/历史恢复与参数调节）。零外部 npm 依赖。"
 }

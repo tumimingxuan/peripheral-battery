@@ -186,19 +186,35 @@
       overflow: hidden;
     }
     .bar-fill {
+      position: relative;
       height: 100%;
       border-radius: 999px;
       background: linear-gradient(90deg, #10b981, #38bdf8);
+      overflow: hidden;
       transition: width .25s ease;
     }
     .bar-fill.charging {
       background: linear-gradient(90deg, #10b981, #38bdf8, #22d3ee, #10b981);
       background-size: 200% 100%;
-      animation: pbChargeFlow 1.8s linear infinite;
+      animation: pbChargeFlow 2s linear infinite;
+    }
+    .bar-fill.charging::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      width: 45%;
+      background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.75), transparent);
+      animation: pbChargeSheen 1.5s ease-in-out infinite;
     }
     @keyframes pbChargeFlow {
       0% { background-position: 0% 0; }
       100% { background-position: 200% 0; }
+    }
+    @keyframes pbChargeSheen {
+      0% { transform: translateX(-120%); }
+      100% { transform: translateX(280%); }
     }
     .grid-2 {
       display: grid;

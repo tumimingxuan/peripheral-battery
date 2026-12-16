@@ -4,6 +4,17 @@
 
 ---
 
+## [v1.1.2] - 2026-12-16
+
+### 修复与视觉优化（Fixed / Improved）
+- **彻底修复流光充电动画不显示的问题**：
+  - 修复 Shadow DOM 样式缓存键（`host.__pbTheme`）未带版本号导致旧 `<style id="pbStyle">` 长期不更新的问题（新增 `:v112` 样式版本标记）；
+  - 修复 `.pb-fill` 内联 `background:` 简写属性覆盖 `background-size: 200% 100%` 导致渐变静止的问题，改为 `background-image` 并为 `.pb-charging .pb-fill::after` 与控制面板 `.bar-fill.charging::after` 增加高对比度**白色流光扫过动画**（GPU 加速 `translateX`），充电状态一眼可见。
+- **新增卡片悬停即时浮层提示（修复悬停不显示「充电中」）**：
+  - 将原仅挂在设备名上的 `title` 扩展到整行 `.pb-item`，并新增 Shadow DOM 内置磨砂浮层 `.pb-tip`（无需等待系统原生 tooltip 延迟），鼠标移到任意设备行、电量百分比或进度条上即可即时弹出 **`⚡ 充电中 · 传输方式 · 读取时间`** 详情，同时避免重复拼接「充电中」文案。
+
+---
+
 ## [v1.1.1] - 2026-12-16
 
 ### 新增功能（Added）
