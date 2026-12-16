@@ -817,6 +817,8 @@ function readWindowsBluetoothBatteryFallback() {
             if (!Number.isFinite(percent)) continue;
             const connMatch = block.match(/\{83da6326-97a6-4088-9453-a1923f573b29\}\[15\][^\r\n]*\r?\n\s*(TRUE|FALSE|是|否)/i);
             const isConnected = Boolean(connMatch && /^(TRUE|是)$/i.test(connMatch[1]));
+            const chgMatch = block.match(/\{104ea319-6ee2-4701-bd47-8ddbf425bbe5\}\[3\][^\r\n]*\r?\n\s*(TRUE|FALSE|是|否)/i);
+            const hwCharging = chgMatch && /^(TRUE|是)$/i.test(chgMatch[1]) ? true : null;
             let recentlyConnected = false;
             const lastConnMatch = block.match(/DEVPKEY_Bluetooth_LastConnectedTime[^\r\n]*\r?\n\s*(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})/i);
             if (lastConnMatch) {
@@ -851,7 +853,7 @@ function readWindowsBluetoothBatteryFallback() {
               transport: '蓝牙 · Windows 已知',
               status: isConnected ? 'online' : 'asleep',
               percent,
-              charging: null,
+              charging: hwCharging,
             }, 'ble'));
           }
           bleCache.winFallbackCount = results.length;
@@ -943,8 +945,81 @@ async function ensureBle(force, bypassCache = false) {
 /** 最近一次成功读数缓存：设备休眠/拔出时展示「上次 x%」。 */
 const lastKnown = new Map();
 
+/** 电量变化趋势持久化：用于为不报 IsCharging 标志的 BLE 设备（如按 10% 步进上报电量的键盘）自动推断充电状态。 */
+const BATTERY_TREND_FILE = join(SETTINGS_DIR, '.pb-battery-trend.json');
+const CHARGING_HOLD_MS = 25 * 60 * 1000; // BLE 键盘常以 10% 步进上报，上升后 25 分钟内保持充电态（掉电则立刻清除）
+
+function loadBatteryTrend() {
+  try {
+    if (existsSync(BATTERY_TREND_FILE)) {
+      const parsed = JSON.parse(readFileSync(BATTERY_TREND_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {}
+  return {};
+}
+
+function saveBatteryTrend(map) {
+  try {
+    mkdirSync(SETTINGS_DIR, { recursive: true });
+    writeFileSync(BATTERY_TREND_FILE, JSON.stringify(map, null, 2), 'utf8');
+  } catch {}
+}
+
+/** 结合硬件 charging 标志与电量上升趋势，补全充电状态。 */
+function applyChargingTrend(readings) {
+  const trend = loadBatteryTrend();
+  const now = Date.now();
+  let dirty = false;
+  const enriched = readings.map((r) => {
+    if (!r || r.status !== 'online' || r.percent == null || !Number.isFinite(Number(r.percent))) {
+      return r;
+    }
+    const mac = extractBtMac(r.key);
+    const tid = mac ? ('mac:' + mac) : r.key;
+    const prev = trend[tid] || null;
+    const pct = Number(r.percent);
+    let charging = r.charging;
+    let detail = r.detail;
+    let risingAt = prev && Number.isFinite(Number(prev.risingAt)) ? Number(prev.risingAt) : 0;
+
+    if (charging === true) {
+      risingAt = now;
+    } else if (prev && Number.isFinite(Number(prev.percent))) {
+      const prevPct = Number(prev.percent);
+      if (pct > prevPct) {
+        // 电量明显上升 → 正在充电
+        risingAt = now;
+        charging = true;
+      } else if (pct < prevPct) {
+        // 电量下降 → 明确放电，立刻结束充电态
+        risingAt = 0;
+        if (charging == null) charging = false;
+      } else if (risingAt > 0 && now - risingAt <= CHARGING_HOLD_MS && pct < 100) {
+        // 步进上报期间电量持平，仍在保持窗口内
+        charging = true;
+      } else if (pct >= 100 && risingAt > 0 && now - risingAt > 5 * 60 * 1000) {
+        risingAt = 0;
+      }
+    }
+
+    if (charging === true && r.charging !== true) {
+      detail = detail ? (detail + ' · 充电中') : '充电中（电量上升检测）';
+    }
+
+    if (!prev || prev.percent !== pct || prev.risingAt !== risingAt || now - (prev.at || 0) > 60_000) {
+      trend[tid] = { percent: pct, at: now, risingAt };
+      dirty = true;
+    }
+    return { ...r, charging, detail };
+  });
+  if (dirty) saveBatteryTrend(trend);
+  return enriched;
+}
+
 /** 把读数与 devices.json 注册表合成卡片快照。 */
-function buildSnapshot(readings, errors, daemonVersion) {
+function buildSnapshot(rawReadings, errors, daemonVersion) {
+  const readings = applyChargingTrend(rawReadings);
   const readingByKey = new Map();
   const readingByMac = new Map();
   for (const reading of readings) {
@@ -975,7 +1050,10 @@ function buildSnapshot(readings, errors, daemonVersion) {
     }
     if (!entry.visible && !(state.showHidden && reading)) continue;
     if (reading) {
-      rows.push({ ...reading, key: entry.key, kind: entry.kind || reading.kind, displayName: entry.customName || reading.name, order: entry.order });
+      const resolvedKind = (entry.kind && entry.kind !== 'bluetooth' && entry.kind !== 'device')
+        ? entry.kind
+        : (reading.kind || entry.kind);
+      rows.push({ ...reading, key: entry.key, kind: resolvedKind, displayName: entry.customName || reading.name, order: entry.order });
     } else {
       const last = lastKnown.get(entry.key) || (entryMac ? lastKnown.get('mac:' + entryMac) : null) || null;
       rows.push({
@@ -1655,17 +1733,18 @@ const INJECT_BODY = [
   "      });",
   "    }",
   "    function valueText(d) {",
-  "      if (d.status === 'online') return d.percent == null ? '电量未知' : (d.percent + '%' + (d.charging ? ' ⚡' : ''));",
+  "      if (d.status === 'online') return d.percent == null ? '电量未知' : (d.charging ? '⚡ ' + d.percent + '%' : d.percent + '%');",
   "      if (d.status === 'asleep') return d.percent != null ? '休眠 · 上次 ' + d.percent + '%' : '休眠';",
   "      if (d.status === 'unplugged') return d.percent != null ? '离线 · 上次 ' + d.percent + '%' : '离线';",
   "      if (d.status === 'missing') return '未接入';",
   "      return '读取失败';",
   "    }",
   "    function toneFor(d) {",
-  "      if (d.status !== 'online' || d.percent == null) return { val: P.muted, fill: P.track, low: false, dim: true };",
-  "      if (d.percent <= 20) return { val: '#ff6b6b', fill: 'linear-gradient(90deg,#f97316,#ef4444)', low: true, dim: false };",
-  "      if (d.percent <= 50) return { val: '#fa8c16', fill: 'linear-gradient(90deg,#fbbf24,#f97316)', low: false, dim: false };",
-  "      return { val: P.ok, fill: P.okFill, low: false, dim: false };",
+  "      if (d.status !== 'online' || d.percent == null) return { val: P.muted, fill: P.track, low: false, dim: true, chg: false };",
+  "      if (d.charging === true) return { val: dark ? '#38bdf8' : '#0284c7', fill: 'linear-gradient(90deg,#10b981,#38bdf8,#22d3ee,#10b981)', low: false, dim: false, chg: true };",
+  "      if (d.percent <= 20) return { val: '#ff6b6b', fill: 'linear-gradient(90deg,#f97316,#ef4444)', low: true, dim: false, chg: false };",
+  "      if (d.percent <= 50) return { val: '#fa8c16', fill: 'linear-gradient(90deg,#fbbf24,#f97316)', low: false, dim: false, chg: false };",
+  "      return { val: P.ok, fill: P.okFill, low: false, dim: false, chg: false };",
   "    }",
   "    // ---- 6) 渲染卡片（可被手动刷新按钮携带新快照重复调用）----",
   "    function renderCard(snap) {",
@@ -1678,6 +1757,7 @@ const INJECT_BODY = [
   "        var d = devices[i];",
   "        var tone = toneFor(d);",
   "        var tipParts = [];",
+  "        if (d.charging === true) tipParts.push('充电中');",
   "        if (d.transport) tipParts.push(d.transport);",
   "        if (d.detail) tipParts.push(d.detail);",
   "        if (d.updatedAt) tipParts.push(d.updatedAt + ' 读取');",
@@ -1686,7 +1766,7 @@ const INJECT_BODY = [
   "        }",
   "        var pct = d.percent == null ? 0 : Math.max(0, Math.min(100, d.percent));",
   "        rowsHtml.push(",
-  "          '<div class=\"pb-item' + (tone.low ? ' pb-low' : '') + '\">',",
+  "          '<div class=\"pb-item' + (tone.low ? ' pb-low' : '') + (tone.chg ? ' pb-charging' : '') + '\">',",
   "          '<div class=\"pb-row\">',",
   "          '<span class=\"pb-ico\">' + (KIND_ICON[d.kind] || KIND_ICON.device) + '</span>',",
   "          '<span class=\"pb-name\" title=\"' + esc(tipParts.join(' · ')) + '\">' + esc(d.displayName) + '</span>',",
@@ -1732,6 +1812,8 @@ const INJECT_BODY = [
   "          '.pb-fill { position:absolute; left:0; top:0; bottom:0; border-radius:999px; transition:width .25s ease; }',",
   "          '.pb-low .pb-val { animation:pb-blink 1.6s ease-in-out infinite; }',",
   "          '@keyframes pb-blink { 0%,100% { opacity:1; } 50% { opacity:.5; } }',",
+  "          '.pb-charging .pb-fill { background-size:200% 100%; animation:pb-charge-flow 1.8s linear infinite; }',",
+  "          '@keyframes pb-charge-flow { 0% { background-position:0% 0; } 100% { background-position:200% 0; } }',",
   "          '.pb-off { color:' + P.muted + '; font-size:10.5px; padding:3px 0 1px; }',",
   "          '.pb-foot { margin-top:8px; padding-top:5px; border-top:1px solid ' + P.div + '; font-size:9.5px; color:' + P.muted + ';',",
   "            'display:flex; justify-content:space-between; gap:6px; font-variant-numeric:tabular-nums; }',",

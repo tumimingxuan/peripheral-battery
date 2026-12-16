@@ -191,6 +191,15 @@
       background: linear-gradient(90deg, #10b981, #38bdf8);
       transition: width .25s ease;
     }
+    .bar-fill.charging {
+      background: linear-gradient(90deg, #10b981, #38bdf8, #22d3ee, #10b981);
+      background-size: 200% 100%;
+      animation: pbChargeFlow 1.8s linear infinite;
+    }
+    @keyframes pbChargeFlow {
+      0% { background-position: 0% 0; }
+      100% { background-position: 200% 0; }
+    }
     .grid-2 {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -365,8 +374,9 @@
       if (!r) return { text: '离线 / 未探测', color: 'var(--muted)', pct: 0 };
       if (r.status === 'online') {
         const pct = r.percent == null ? 0 : r.percent;
-        const color = pct <= 20 ? 'var(--danger)' : pct <= 50 ? 'var(--warn)' : 'var(--ok)';
-        return { text: (r.percent == null ? '在线' : r.percent + '%' + (r.charging ? ' ⚡' : '')), color, pct };
+        const charging = r.charging === true;
+        const color = charging ? 'var(--accent)' : (pct <= 20 ? 'var(--danger)' : pct <= 50 ? 'var(--warn)' : 'var(--ok)');
+        return { text: (r.percent == null ? '在线' : (charging ? '⚡ ' + r.percent + '%' : r.percent + '%')), color, pct, charging };
       }
       if (r.status === 'asleep') return { text: '休眠' + (r.percent != null ? ' · ' + r.percent + '%' : ''), color: 'var(--muted)', pct: r.percent || 0 };
       if (r.status === 'unplugged') return { text: '离线' + (r.percent != null ? ' · 上次 ' + r.percent + '%' : ''), color: 'var(--muted)', pct: r.percent || 0 };
@@ -441,7 +451,7 @@
         const bar = document.createElement('div');
         bar.className = 'bar';
         const fill = document.createElement('div');
-        fill.className = 'bar-fill';
+        fill.className = 'bar-fill' + (st.charging ? ' charging' : '');
         fill.style.width = Math.max(0, Math.min(100, st.pct)) + '%';
         bar.appendChild(fill);
 
