@@ -1,0 +1,664 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>外设电量控制面板</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0f1422;
+      --card: rgba(26, 35, 58, 0.78);
+      --card-bd: rgba(255, 255, 255, 0.12);
+      --input-bg: rgba(15, 21, 38, 0.75);
+      --text: #f1f5f9;
+      --sub: #cbd5e1;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --track: rgba(255, 255, 255, 0.1);
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f3f6fc;
+        --card: rgba(255, 255, 255, 0.9);
+        --card-bd: rgba(15, 23, 42, 0.1);
+        --input-bg: rgba(241, 245, 249, 0.9);
+        --text: #0f172a;
+        --sub: #334155;
+        --muted: #64748b;
+        --accent: #0284c7;
+        --ok: #059669;
+        --warn: #d97706;
+        --danger: #dc2626;
+        --track: rgba(15, 23, 42, 0.1);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      font-size: 12.5px;
+      color: var(--text);
+      background: var(--bg);
+      line-height: 1.45;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--track);
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--ok); }
+    .btn {
+      border: 1px solid var(--card-bd);
+      background: var(--card);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: opacity .15s, border-color .15s;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn.primary {
+      background: linear-gradient(135deg, #0ea5e9, #2563eb);
+      border-color: transparent;
+      color: #fff;
+      font-weight: 600;
+    }
+    .btn.danger { color: var(--danger); }
+    .btn.sm { padding: 3px 7px; font-size: 11px; border-radius: 6px; }
+    .section {
+      background: var(--card);
+      border: 1px solid var(--card-bd);
+      border-radius: 12px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    .section-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+      font-weight: 700;
+      font-size: 12.5px;
+    }
+    .hint { font-size: 11px; color: var(--muted); font-weight: 400; }
+    .dev-list { display: flex; flex-direction: column; gap: 8px; }
+    .dev-card {
+      border: 1px solid var(--card-bd);
+      border-radius: 10px;
+      padding: 9px 10px;
+      background: var(--input-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .dev-card.hidden-dev { opacity: 0.62; }
+    .dev-top {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dev-name-input, .text-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      background: transparent;
+      border: 1px solid transparent;
+      border-bottom: 1px dashed var(--card-bd);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 2px 4px;
+      border-radius: 4px;
+    }
+    .text-input {
+      background: var(--card);
+      border: 1px solid var(--card-bd);
+      font-weight: 400;
+      padding: 5px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      width: 100%;
+    }
+    .dev-name-input:focus, .text-input:focus {
+      outline: none;
+      border-color: var(--accent);
+      background: var(--card);
+    }
+    .dev-pct {
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      font-size: 12px;
+    }
+    .dev-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .dev-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    select, input[type="number"] {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--card-bd);
+      border-radius: 6px;
+      padding: 4px 6px;
+      font-size: 11.5px;
+    }
+    .bar {
+      height: 4px;
+      border-radius: 999px;
+      background: var(--track);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #10b981, #38bdf8);
+      transition: width .25s ease;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .field label { font-size: 11.5px; color: var(--sub); }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--sub);
+      cursor: pointer;
+    }
+    .footer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .toast {
+      font-size: 11.5px;
+      color: var(--ok);
+      min-height: 18px;
+    }
+    .toast.err { color: var(--danger); }
+    .sub-block {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px dashed var(--card-bd);
+    }
+    .add-form {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 8px;
+      padding: 10px;
+      border-radius: 10px;
+      border: 1px solid var(--card-bd);
+      background: var(--input-bg);
+    }
+    .add-form.open { display: flex; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">
+      <span>🔋 外设电量控制面板</span>
+      <span id="statusPill" class="pill">加载中…</span>
+    </div>
+    <button id="refreshBtn" class="btn">⟳ 强制扫描</button>
+  </div>
+
+  <div class="section">
+    <div class="section-hd">
+      <span>已管理设备</span>
+      <div style="display:flex;gap:6px;">
+        <button id="toggleAddBtn" class="btn sm">+ 新增设备</button>
+      </div>
+    </div>
+
+    <div id="addForm" class="add-form">
+      <div class="hint">手动添加设备（也可从下方「扫描发现 / 历史记录」一键加入）</div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="newName">显示名称</label>
+          <input id="newName" class="text-input" placeholder="如：AOC GK300 键盘" />
+        </div>
+        <div class="field">
+          <label for="newKind">设备类型</label>
+          <select id="newKind">
+            <option value="keyboard">⌨️ 键盘</option>
+            <option value="mouse">🖱️ 鼠标</option>
+            <option value="headset">🎧 耳机</option>
+            <option value="gamepad">🎮 手柄</option>
+            <option value="bluetooth">🎧 蓝牙</option>
+            <option value="device">🔋 设备</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="newTransport">连接方式</label>
+          <input id="newTransport" class="text-input" value="BLE · GATT" placeholder="BLE · GATT / 2.4G" />
+        </div>
+        <div class="field">
+          <label for="newKey">设备 Key（唯一标识）</label>
+          <input id="newKey" class="text-input" placeholder="ble:... 或适配器 ID" />
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:6px;">
+        <button id="cancelAddBtn" class="btn sm">取消</button>
+        <button id="confirmAddBtn" class="btn sm primary">添加到列表</button>
+      </div>
+    </div>
+
+    <div id="deviceList" class="dev-list" style="margin-top:8px;"></div>
+
+    <div id="unmanagedWrap" class="sub-block" style="display:none;">
+      <div class="hint" style="margin-bottom:6px;">新探测到但未加入管理的在线设备：</div>
+      <div id="unmanagedList" class="dev-list"></div>
+    </div>
+
+    <div id="historyWrap" class="sub-block" style="display:none;">
+      <div class="hint" style="margin-bottom:6px;">可一键恢复的历史设备（之前删除或备份中的设备）：</div>
+      <div id="historyList" class="dev-list"></div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-hd">
+      <span>左侧栏卡片参数</span>
+      <span class="hint">保存后立即同步</span>
+    </div>
+    <div class="grid-2">
+      <div class="field">
+        <label for="refreshSeconds">自动刷新间隔（秒）</label>
+        <input id="refreshSeconds" type="number" min="30" max="3600" step="10" />
+      </div>
+      <div class="field">
+        <label for="maxRows">最多显示行数</label>
+        <input id="maxRows" type="number" min="1" max="12" step="1" />
+      </div>
+      <div class="field">
+        <label for="bleTtlSeconds">蓝牙扫描缓存（秒）</label>
+        <input id="bleTtlSeconds" type="number" min="30" max="3600" step="30" />
+      </div>
+    </div>
+    <label class="check-row">
+      <input id="showHidden" type="checkbox" />
+      <span>隐藏但当前在线的设备仍强制显示在卡片中</span>
+    </label>
+    <div class="footer-bar">
+      <div id="toast" class="toast"></div>
+      <button id="saveBtn" class="btn primary">保存并同步左侧栏</button>
+    </div>
+  </div>
+
+  <script>
+    const KIND_OPTIONS = [
+      ['mouse', '🖱️ 鼠标'],
+      ['keyboard', '⌨️ 键盘'],
+      ['headset', '🎧 耳机'],
+      ['gamepad', '🎮 手柄'],
+      ['bluetooth', '🎧 蓝牙'],
+      ['device', '🔋 设备'],
+    ];
+
+    let state = { devices: [], history: [], settings: {}, snapshot: null };
+
+    function setToast(text, isErr = false) {
+      const el = document.getElementById('toast');
+      el.textContent = text || '';
+      el.className = 'toast' + (isErr ? ' err' : '');
+    }
+
+    function readingMap() {
+      const map = new Map();
+      const list = (state.snapshot && state.snapshot.devices) || [];
+      for (const d of list) map.set(d.key, d);
+      return map;
+    }
+
+    function statusLabel(r) {
+      if (!r) return { text: '离线 / 未探测', color: 'var(--muted)', pct: 0 };
+      if (r.status === 'online') {
+        const pct = r.percent == null ? 0 : r.percent;
+        const color = pct <= 20 ? 'var(--danger)' : pct <= 50 ? 'var(--warn)' : 'var(--ok)';
+        return { text: (r.percent == null ? '在线' : r.percent + '%' + (r.charging ? ' ⚡' : '')), color, pct };
+      }
+      if (r.status === 'asleep') return { text: '休眠' + (r.percent != null ? ' · ' + r.percent + '%' : ''), color: 'var(--muted)', pct: r.percent || 0 };
+      if (r.status === 'unplugged') return { text: '离线' + (r.percent != null ? ' · 上次 ' + r.percent + '%' : ''), color: 'var(--muted)', pct: r.percent || 0 };
+      return { text: r.status || '未知', color: 'var(--muted)', pct: 0 };
+    }
+
+    function addDeviceToList(item) {
+      if (!item || !item.key) return;
+      if (state.devices.some((d) => d.key === item.key)) {
+        setToast('该设备已在列表中', true);
+        return;
+      }
+      state.devices.push({
+        key: item.key,
+        name: item.name || item.displayName || item.key,
+        kind: item.kind || 'device',
+        transport: item.transport || '',
+        visible: true,
+        order: state.devices.length + 1,
+        customName: item.customName || null,
+      });
+      render();
+      setToast('已加入列表，请点击「保存并同步左侧栏」生效');
+    }
+
+    function render() {
+      const pill = document.getElementById('statusPill');
+      if (state.snapshot) {
+        pill.textContent = `${state.snapshot.onlineCount || 0} 在线 · ${state.snapshot.generatedAtText || ''}`;
+        pill.className = 'pill' + (state.snapshot.daemonOk ? ' ok' : '');
+      } else {
+        pill.textContent = '等待同步';
+        pill.className = 'pill';
+      }
+
+      const rmap = readingMap();
+      const listEl = document.getElementById('deviceList');
+      listEl.innerHTML = '';
+
+      if (state.devices.length === 0) {
+        listEl.innerHTML = '<div class="hint">暂无已管理设备，可点击「+ 新增设备」或右上角「强制扫描」。</div>';
+      }
+
+      state.devices.forEach((dev, idx) => {
+        const r = rmap.get(dev.key);
+        const st = statusLabel(r);
+        const card = document.createElement('div');
+        card.className = 'dev-card' + (dev.visible === false ? ' hidden-dev' : '');
+
+        const top = document.createElement('div');
+        top.className = 'dev-top';
+
+        const vis = document.createElement('input');
+        vis.type = 'checkbox';
+        vis.checked = dev.visible !== false;
+        vis.title = '显示/隐藏';
+        vis.onchange = () => { dev.visible = vis.checked; render(); };
+
+        const nameInput = document.createElement('input');
+        nameInput.className = 'dev-name-input';
+        nameInput.value = dev.customName || dev.name || dev.key;
+        nameInput.placeholder = '输入自定义显示名称';
+        nameInput.oninput = () => { dev.customName = nameInput.value.trim() || null; };
+
+        const pct = document.createElement('span');
+        pct.className = 'dev-pct';
+        pct.style.color = st.color;
+        pct.textContent = st.text;
+
+        top.append(vis, nameInput, pct);
+
+        const bar = document.createElement('div');
+        bar.className = 'bar';
+        const fill = document.createElement('div');
+        fill.className = 'bar-fill';
+        fill.style.width = Math.max(0, Math.min(100, st.pct)) + '%';
+        bar.appendChild(fill);
+
+        const meta = document.createElement('div');
+        meta.className = 'dev-meta';
+        const info = document.createElement('span');
+        info.textContent = dev.transport || (r && r.transport) || dev.key;
+
+        const actions = document.createElement('div');
+        actions.className = 'dev-actions';
+
+        const kindSel = document.createElement('select');
+        for (const [val, label] of KIND_OPTIONS) {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = label;
+          if ((dev.kind || 'device') === val) opt.selected = true;
+          kindSel.appendChild(opt);
+        }
+        kindSel.onchange = () => { dev.kind = kindSel.value; };
+
+        const upBtn = document.createElement('button');
+        upBtn.className = 'btn sm';
+        upBtn.textContent = '↑';
+        upBtn.disabled = idx === 0;
+        upBtn.onclick = () => {
+          [state.devices[idx - 1], state.devices[idx]] = [state.devices[idx], state.devices[idx - 1]];
+          render();
+        };
+
+        const downBtn = document.createElement('button');
+        downBtn.className = 'btn sm';
+        downBtn.textContent = '↓';
+        downBtn.disabled = idx === state.devices.length - 1;
+        downBtn.onclick = () => {
+          [state.devices[idx + 1], state.devices[idx]] = [state.devices[idx], state.devices[idx + 1]];
+          render();
+        };
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'btn sm danger';
+        delBtn.textContent = '删除';
+        delBtn.onclick = () => {
+          const [removed] = state.devices.splice(idx, 1);
+          if (removed && !state.history.some((h) => h.key === removed.key)) {
+            state.history.push(removed);
+          }
+          render();
+        };
+
+        actions.append(kindSel, upBtn, downBtn, delBtn);
+        meta.append(info, actions);
+        card.append(top, bar, meta);
+        listEl.appendChild(card);
+      });
+
+      const managedKeys = new Set(state.devices.map((d) => d.key));
+
+      // 1) Newly discovered live devices
+      const extras = ((state.snapshot && state.snapshot.devices) || []).filter((d) => !managedKeys.has(d.key));
+      const unWrap = document.getElementById('unmanagedWrap');
+      const unList = document.getElementById('unmanagedList');
+      unList.innerHTML = '';
+      if (extras.length > 0) {
+        unWrap.style.display = 'block';
+        for (const d of extras) {
+          const row = document.createElement('div');
+          row.className = 'dev-card';
+          const top = document.createElement('div');
+          top.className = 'dev-top';
+          const label = document.createElement('span');
+          label.style.flex = '1';
+          label.textContent = `${d.displayName || d.key} (${d.transport || d.source || ''})${d.percent != null ? ' · ' + d.percent + '%' : ''}`;
+          const addBtn = document.createElement('button');
+          addBtn.className = 'btn sm primary';
+          addBtn.textContent = '+ 加入管理';
+          addBtn.onclick = () => addDeviceToList(d);
+          top.append(label, addBtn);
+          row.appendChild(top);
+          unList.appendChild(row);
+        }
+      } else {
+        unWrap.style.display = 'none';
+      }
+
+      // 2) Recoverable historical / backup devices
+      const extraKeys = new Set(extras.map((d) => d.key));
+      const hist = (state.history || []).filter((h) => h && h.key && !managedKeys.has(h.key) && !extraKeys.has(h.key));
+      const hWrap = document.getElementById('historyWrap');
+      const hList = document.getElementById('historyList');
+      hList.innerHTML = '';
+      if (hist.length > 0) {
+        hWrap.style.display = 'block';
+        for (const h of hist) {
+          const row = document.createElement('div');
+          row.className = 'dev-card';
+          const top = document.createElement('div');
+          top.className = 'dev-top';
+          const label = document.createElement('span');
+          label.style.flex = '1';
+          label.style.minWidth = '0';
+          label.style.overflow = 'hidden';
+          label.style.textOverflow = 'ellipsis';
+          label.style.whiteSpace = 'nowrap';
+          label.title = h.key;
+          label.textContent = `${h.customName || h.name || h.key} (${h.transport || '历史记录'})`;
+          const addBtn = document.createElement('button');
+          addBtn.className = 'btn sm';
+          addBtn.textContent = '+ 恢复添加';
+          addBtn.onclick = () => addDeviceToList(h);
+          top.append(label, addBtn);
+          row.appendChild(top);
+          hList.appendChild(row);
+        }
+      } else {
+        hWrap.style.display = 'none';
+      }
+
+      document.getElementById('refreshSeconds').value = state.settings.refreshSeconds ?? 120;
+      document.getElementById('maxRows').value = state.settings.maxRows ?? 6;
+      document.getElementById('bleTtlSeconds').value = state.settings.bleTtlSeconds ?? 600;
+      document.getElementById('showHidden').checked = Boolean(state.settings.showHidden);
+    }
+
+    async function load() {
+      try {
+        const res = await fetch('/api/state', { cache: 'no-store' });
+        const data = await res.json();
+        state.devices = data.devices || [];
+        state.history = data.history || [];
+        state.settings = data.settings || {};
+        state.snapshot = data.snapshot || null;
+        render();
+      } catch (err) {
+        setToast('加载失败：' + err.message, true);
+      }
+    }
+
+    document.getElementById('toggleAddBtn').onclick = () => {
+      document.getElementById('addForm').classList.toggle('open');
+    };
+    document.getElementById('cancelAddBtn').onclick = () => {
+      document.getElementById('addForm').classList.remove('open');
+    };
+    document.getElementById('confirmAddBtn').onclick = () => {
+      const name = document.getElementById('newName').value.trim();
+      const kind = document.getElementById('newKind').value;
+      const transport = document.getElementById('newTransport').value.trim();
+      const key = document.getElementById('newKey').value.trim();
+      if (!name || !key) {
+        setToast('请填写显示名称和设备 Key', true);
+        return;
+      }
+      addDeviceToList({ key, name, customName: name, kind, transport });
+      document.getElementById('newName').value = '';
+      document.getElementById('newKey').value = '';
+      document.getElementById('addForm').classList.remove('open');
+    };
+
+    document.getElementById('saveBtn').onclick = async () => {
+      const btn = document.getElementById('saveBtn');
+      btn.disabled = true;
+      setToast('正在保存并同步…');
+      try {
+        const nextSettings = {
+          refreshSeconds: Number(document.getElementById('refreshSeconds').value) || 120,
+          maxRows: Number(document.getElementById('maxRows').value) || 6,
+          bleTtlSeconds: Number(document.getElementById('bleTtlSeconds').value) || 600,
+          showHidden: document.getElementById('showHidden').checked,
+        };
+        const r1 = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ settings: nextSettings }),
+        });
+        const d1 = await r1.json();
+        const r2 = await fetch('/api/devices', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ devices: state.devices }),
+        });
+        const d2 = await r2.json();
+        if (!d1.ok || !d2.ok) throw new Error(d1.error || d2.error || '保存失败');
+        state.settings = d1.settings;
+        state.devices = d2.devices;
+        state.history = d2.history || state.history;
+        state.snapshot = d2.snapshot || d1.snapshot || state.snapshot;
+        render();
+        setToast('已保存并同步到左侧栏');
+      } catch (err) {
+        setToast('保存失败：' + err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    document.getElementById('refreshBtn').onclick = async () => {
+      const btn = document.getElementById('refreshBtn');
+      btn.disabled = true;
+      setToast('正在强制扫描蓝牙与 2.4G 外设…');
+      try {
+        const res = await fetch('/api/refresh', { method: 'POST' });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || '刷新失败');
+        state.devices = data.devices || state.devices;
+        state.history = data.history || state.history;
+        state.snapshot = data.snapshot || state.snapshot;
+        render();
+        setToast('强制扫描完成');
+      } catch (err) {
+        setToast('刷新失败：' + err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    load();
+  </script>
+</body>
+</html>

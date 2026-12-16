@@ -19,10 +19,10 @@
 //   - 注入元素使用独立 Shadow DOM 与独立 id，不与 agy-beautify 的元素相互覆盖。
 // ============================================================================
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -329,19 +329,27 @@ class DaemonClient {
     });
   }
 
-  dispose() {
-    this.disposed = true;
-    this.failAll('daemon 客户端已释放');
+  reset() {
+    this.failAll('daemon 已重置');
     const child = this.child;
     this.child = null;
     if (!child) return;
     try { child.stdin.end(); } catch { /* 忽略 */ }
     try { child.kill(); } catch { /* 忽略 */ }
   }
+
+  dispose() {
+    this.disposed = true;
+    this.reset();
+  }
 }
 
 const daemon = DAEMON_EXE
   ? new DaemonClient({ exePath: DAEMON_EXE })
+  : null;
+// 独立蓝牙 RPC 子进程：防止 Windows GATT 扫描卡顿连带阻塞主 daemon 的 ping 与 2.4G 适配器查询。
+const bleDaemon = DAEMON_EXE
+  ? new DaemonClient({ exePath: DAEMON_EXE, idleSeconds: 120, requestTimeoutMs: 5000 })
   : null;
 
 // ----------------------------------------------------------------------------
@@ -759,14 +767,129 @@ const pollState = {
 };
 
 // 蓝牙扫描缓存：BLE 扫描约 1–3 秒，按 TTL 复用，force 时用短阈值。
-const bleCache = { readings: [], scannedAt: 0, error: null, diagnostics: null };
+const bleCache = { readings: [], scannedAt: 0, error: null, diagnostics: null, winFallbackCount: 0, winFallbackError: null };
+
+/** 提取蓝牙设备 Key 里的 12 位小写 MAC 地址，用于跨 BLE·GATT 与 Windows PnP 通道精准匹配与去重。 */
+function extractBtMac(key) {
+  const s = String(key || '').toLowerCase();
+  const m1 = s.match(/([0-9a-f]{2}(?::[0-9a-f]{2}){5})$/);
+  if (m1) return m1[1].replace(/:/g, '');
+  const m2 = s.match(/dev_([0-9a-f]{12})/i);
+  if (m2) return m2[1].toLowerCase();
+  const m3 = s.match(/&([0-9a-f]{12})(?:_|$)/i);
+  if (m3) return m3[1].toLowerCase();
+  return '';
+}
+
+/** 兜底读取 Windows 已知蓝牙设备电量（原生 pnputil，语言无关 DEVPKEY 解析，约 0.5 秒完成，不阻塞）。 */
+function readWindowsBluetoothBatteryFallback() {
+  return new Promise((resolve) => {
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const pnputilExe = join(sysRoot, 'System32', 'pnputil.exe');
+    execFile(
+      existsSync(pnputilExe) ? pnputilExe : 'pnputil.exe',
+      ['/enum-devices', '/class', 'Bluetooth', '/connected', '/properties'],
+      { timeout: 8000, windowsHide: true, maxBuffer: 8 * 1024 * 1024, encoding: 'buffer' },
+      (err, stdoutBuf) => {
+        if (err || !stdoutBuf || stdoutBuf.length === 0) {
+          bleCache.winFallbackCount = 0;
+          bleCache.winFallbackError = err ? msg(err) : 'empty stdout';
+          return resolve([]);
+        }
+        try {
+          let stdout = stdoutBuf.toString('utf8');
+          if (stdout.includes('\uFFFD')) {
+            try { stdout = new TextDecoder('gb18030').decode(stdoutBuf); } catch {}
+          }
+          const blocks = String(stdout).split(/\r?\n\r?\n+/);
+          const now = Date.now();
+          const results = [];
+          for (const block of blocks) {
+            const idMatch =
+              block.match(/DEVPKEY_Device_InstanceId[^\r\n]*\r?\n\s*([^\r\n]+)/i) ||
+              block.match(/(?:Instance ID|实例\s*ID)[^:\r\n]*:\s*([^\r\n]+)/i);
+            if (!idMatch) continue;
+            const instanceId = idMatch[1].trim();
+            if (!/^BTH(LE|ENUM)\\/i.test(instanceId)) continue;
+            const battMatch = block.match(/\{104ea319-6ee2-4701-bd47-8ddbf425bbe5\}\[2\][^\r\n]*\r?\n\s*(?:0x[0-9a-f]+\s*\((\d+)\)|(\d+))/i);
+            if (!battMatch) continue;
+            const percent = Number(battMatch[1] || battMatch[2]);
+            if (!Number.isFinite(percent)) continue;
+            const connMatch = block.match(/\{83da6326-97a6-4088-9453-a1923f573b29\}\[15\][^\r\n]*\r?\n\s*(TRUE|FALSE|是|否)/i);
+            const isConnected = Boolean(connMatch && /^(TRUE|是)$/i.test(connMatch[1]));
+            let recentlyConnected = false;
+            const lastConnMatch = block.match(/DEVPKEY_Bluetooth_LastConnectedTime[^\r\n]*\r?\n\s*(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})/i);
+            if (lastConnMatch) {
+              const dt = new Date(
+                Number(lastConnMatch[1]),
+                Number(lastConnMatch[2]) - 1,
+                Number(lastConnMatch[3]),
+                Number(lastConnMatch[4]),
+                Number(lastConnMatch[5]),
+                Number(lastConnMatch[6]),
+              );
+              const ageMs = Math.abs(now - dt.getTime());
+              if (ageMs <= 30 * 60 * 1000) recentlyConnected = true;
+            }
+            if (!isConnected && !recentlyConnected) continue;
+            const descMatch =
+              block.match(/DEVPKEY_Device_FriendlyName[^\r\n]*\r?\n\s*([^\r\n]+)/i) ||
+              block.match(/DEVPKEY_NAME[^\r\n]*\r?\n\s*([^\r\n]+)/i) ||
+              block.match(/(?:Device Description|设备描述)[^:\r\n]*:\s*([^\r\n]+)/i);
+            const name = descMatch ? descMatch[1].trim() : 'Bluetooth 设备';
+            const catMatch = block.match(/DEVPKEY_DeviceContainer_Category[^\r\n]*\r?\n\s*([^\r\n]+)/i);
+            const catStr = catMatch ? catMatch[1] : '';
+            const inferredKind = /keyboard/i.test(catStr) ? 'keyboard'
+              : /mouse/i.test(catStr) ? 'mouse'
+                : /audio|head|ear/i.test(catStr) ? 'headset'
+                  : /gam|controller/i.test(catStr) ? 'gamepad'
+                    : guessKind(name);
+            results.push(normalizeReading({
+              key: 'ble:' + instanceId.toUpperCase(),
+              name,
+              kind: inferredKind,
+              transport: '蓝牙 · Windows 已知',
+              status: isConnected ? 'online' : 'asleep',
+              percent,
+              charging: null,
+            }, 'ble'));
+          }
+          bleCache.winFallbackCount = results.length;
+          bleCache.winFallbackError = null;
+          resolve(results);
+        } catch (parseErr) {
+          bleCache.winFallbackCount = 0;
+          bleCache.winFallbackError = msg(parseErr);
+          resolve([]);
+        }
+      },
+    );
+  });
+}
 
 async function scanBle() {
-  if (!daemon) return;
-  try {
-    const data = await daemon.request('ble', {}, 25000);
+  let daemonReadings = [];
+  let daemonErr = null;
+  // 并行跑独立 bleDaemon（4.5秒超时，超时即重置子进程，绝不阻塞主 daemon）与 Windows pnputil 兜底（~0.4秒）。
+  const blePromise = bleDaemon
+    ? bleDaemon.request('ble', {}, 4500).then(
+      (data) => ({ ok: true, data }),
+      (error) => {
+        if (error && error.code === 'timeout') bleDaemon.reset();
+        return { ok: false, error };
+      },
+    )
+    : Promise.resolve({ ok: false, error: new Error('bleDaemon 不可用') });
+
+  const [daemonResult, winReadings] = await Promise.all([
+    blePromise,
+    readWindowsBluetoothBatteryFallback(),
+  ]);
+
+  if (daemonResult.ok) {
+    const data = daemonResult.data;
     const raw = Array.isArray(data.devices) ? data.devices : [];
-    bleCache.readings = raw
+    daemonReadings = raw
       .filter((d) => d && d.percent != null && Number.isFinite(Number(d.percent)))
       .map((d) => normalizeReading({
         key: 'ble:' + (d.id || d.name || 'unknown'),
@@ -780,18 +903,38 @@ async function scanBle() {
         detail: d.detail || null,
         components: Array.isArray(d.components) ? d.components : [],
       }, 'ble'));
-    bleCache.scannedAt = Date.now();
-    bleCache.error = null;
     bleCache.diagnostics = data.diagnostics || null;
-  } catch (error) {
-    bleCache.error = msg(error);
+  } else {
+    daemonErr = msg(daemonResult.error);
   }
+
+  // 合并 Windows PnP 已知蓝牙电量，并按蓝牙 MAC 地址（12位十六进制）去重，避免同一把设备以 BLE·GATT 和 Windows 已知各出现一次。
+  const merged = new Map();
+  const seenMacs = new Set();
+  const seenNames = new Set();
+  for (const r of daemonReadings) {
+    merged.set(r.key, r);
+    const mac = extractBtMac(r.key);
+    if (mac) seenMacs.add(mac);
+    if (r.name) seenNames.add(r.name.toLowerCase());
+  }
+  for (const r of winReadings) {
+    const mac = extractBtMac(r.key);
+    if (merged.has(r.key)) continue;
+    if (mac && seenMacs.has(mac)) continue;
+    if (r.name && seenNames.has(r.name.toLowerCase())) continue;
+    merged.set(r.key, r);
+    if (mac) seenMacs.add(mac);
+  }
+  bleCache.readings = [...merged.values()];
+  bleCache.scannedAt = Date.now();
+  bleCache.error = bleCache.readings.length > 0 ? null : daemonErr;
 }
 
-async function ensureBle(force) {
+async function ensureBle(force, bypassCache = false) {
   const ttlMs = Math.max(30, Number(state.bleTtlSeconds) || 600) * 1000;
-  const staleAfter = bleCache.scannedAt === 0 ? 0 : (force ? 30000 : ttlMs);
-  if (bleCache.scannedAt === 0 || Date.now() - bleCache.scannedAt > staleAfter) {
+  const staleAfter = (bleCache.scannedAt === 0 || bypassCache) ? 0 : (force ? 30000 : ttlMs);
+  if (bleCache.scannedAt === 0 || bypassCache || Date.now() - bleCache.scannedAt > staleAfter) {
     await scanBle();
   }
   return bleCache.readings;
@@ -803,28 +946,38 @@ const lastKnown = new Map();
 /** 把读数与 devices.json 注册表合成卡片快照。 */
 function buildSnapshot(readings, errors, daemonVersion) {
   const readingByKey = new Map();
+  const readingByMac = new Map();
   for (const reading of readings) {
     if (readingByKey.has(reading.key)) continue;
     readingByKey.set(reading.key, reading);
+    const mac = extractBtMac(reading.key);
+    if (mac && !readingByMac.has(mac)) readingByMac.set(mac, reading);
     if (reading.status === 'online' && reading.percent != null) {
       lastKnown.set(reading.key, { percent: reading.percent, charging: reading.charging });
+      if (mac) lastKnown.set('mac:' + mac, { percent: reading.percent, charging: reading.charging });
     }
   }
 
   const registry = readRegistry();
   const rows = [];
   const usedKeys = new Set();
+  const usedMacs = new Set();
 
-  // 1) 注册表设备（含自定义名）：可见必显示；隐藏设备（如罗技 G502）在 showHidden
-  //    开启且有本轮实时读数（任意状态，含读取失败/休眠）时也展示，让卡片如实反映本机外设。
+  // 1) 注册表设备（含自定义名）：优先精确 Key 匹配，其次按蓝牙 MAC 跨通道匹配（BLE·GATT ↔ Windows PnP）。
   for (const entry of [...registry].sort((a, b) => a.order - b.order)) {
-    const reading = readingByKey.get(entry.key);
-    if (reading) usedKeys.add(entry.key);
+    const entryMac = extractBtMac(entry.key);
+    const reading = readingByKey.get(entry.key) || (entryMac ? readingByMac.get(entryMac) : null);
+    if (reading) {
+      usedKeys.add(reading.key);
+      if (entryMac) usedMacs.add(entryMac);
+      const rMac = extractBtMac(reading.key);
+      if (rMac) usedMacs.add(rMac);
+    }
     if (!entry.visible && !(state.showHidden && reading)) continue;
     if (reading) {
-      rows.push({ ...reading, displayName: entry.customName || reading.name, order: entry.order });
+      rows.push({ ...reading, key: entry.key, kind: entry.kind || reading.kind, displayName: entry.customName || reading.name, order: entry.order });
     } else {
-      const last = lastKnown.get(entry.key) || null;
+      const last = lastKnown.get(entry.key) || (entryMac ? lastKnown.get('mac:' + entryMac) : null) || null;
       rows.push({
         key: entry.key,
         name: entry.name,
@@ -842,9 +995,11 @@ function buildSnapshot(readings, errors, daemonVersion) {
       });
     }
   }
-  // 2) 有读数但不在注册表里的设备（新设备/未注册）追加在最后。
+  // 2) 有读数但不在注册表里的设备（新设备/未注册）追加在最后（按 Key 和 MAC 双重去重）。
   for (const [key, reading] of readingByKey) {
     if (usedKeys.has(key)) continue;
+    const rMac = extractBtMac(key);
+    if (rMac && usedMacs.has(rMac)) continue;
     rows.push({ ...reading, displayName: reading.name, order: 9999 });
   }
 
@@ -890,9 +1045,87 @@ function buildSnapshot(readings, errors, daemonVersion) {
 
 const SHARED_SNAPSHOT_FILE = join(SETTINGS_DIR, '.pb-shared-snapshot.json');
 const SHARED_POLL_LOCK_FILE = join(SETTINGS_DIR, '.pb-poll.lock');
+const CDP_LEADER_LOCK_FILE = join(SETTINGS_DIR, '.pb-cdp-leader.lock');
 const SHARED_CACHE_TTL_MS = 60_000;
 const FORCE_MIN_INTERVAL_MS = 15_000;
 const EVENT_COOLDOWN_MS = 45_000;
+const CDP_LEADER_TTL_MS = 15_000;
+
+let lastConfigMtimeSig = '';
+let lastReadingsCache = [];
+let lastErrorsCache = [];
+
+function getConfigMtimeSig() {
+  const mtime = (p) => {
+    try { return statSync(p).mtimeMs; } catch { return 0; }
+  };
+  return mtime(DEVICE_REGISTRY_FILE) + ':' + mtime(STATE_FILE);
+}
+
+/** 从跨进程共享快照同步更新的状态，避免多个 MCP 实例持有不同步时间戳互相覆盖导致卡片闪烁。 */
+function syncSnapshotFromShared() {
+  const shared = readSharedSnapshot();
+  if (!shared || !shared.snapshot) return false;
+  const sharedGen = Number(shared.snapshot.generatedAt) || 0;
+  const localGen = Number(pollState.snapshot && pollState.snapshot.generatedAt) || 0;
+  if (sharedGen > localGen) {
+    pollState.snapshot = shared.snapshot;
+    pollState.lastPolledAt = Number(shared.savedAtMs) || sharedGen;
+    if (shared.snapshot.daemonVersion) pollState.daemonVersion = shared.snapshot.daemonVersion;
+    pollState.daemonOk = Boolean(shared.snapshot.daemonOk);
+    return true;
+  }
+  return false;
+}
+
+/** 跨进程 CDP 注入主控租约：同一时刻仅允许 1 个 server.mjs 执行定时保活注入，杜绝多实例乒乓重绘。 */
+function acquireCdpLeaderLease() {
+  try {
+    mkdirSync(SETTINGS_DIR, { recursive: true });
+    const now = Date.now();
+    if (existsSync(CDP_LEADER_LOCK_FILE)) {
+      try {
+        const cur = JSON.parse(readFileSync(CDP_LEADER_LOCK_FILE, 'utf8'));
+        const curPid = Number(cur && cur.pid);
+        const curAt = Number(cur && cur.at) || 0;
+        if (curPid && curPid !== process.pid && isPidAliveLocal(curPid) && now - curAt < CDP_LEADER_TTL_MS) {
+          return false;
+        }
+      } catch {}
+    }
+    writeFileSync(CDP_LEADER_LOCK_FILE, JSON.stringify({ pid: process.pid, at: now, port: httpPort }), 'utf8');
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function releaseCdpLeaderLease() {
+  try {
+    if (!existsSync(CDP_LEADER_LOCK_FILE)) return;
+    const cur = JSON.parse(readFileSync(CDP_LEADER_LOCK_FILE, 'utf8'));
+    if (cur && Number(cur.pid) === process.pid) unlinkSync(CDP_LEADER_LOCK_FILE);
+  } catch {}
+}
+
+/** 仅按最新 devices.json 与 pb-state.json 重建快照并推送到左侧栏（无需重扫硬件，毫秒级生效）。 */
+async function reloadConfigAndInject() {
+  try {
+    Object.assign(state, loadState());
+    lastConfigMtimeSig = getConfigMtimeSig();
+    if (lastReadingsCache.length > 0 || pollState.daemonOk) {
+      pollState.snapshot = buildSnapshot(lastReadingsCache, lastErrorsCache, pollState.daemonVersion);
+      pollState.snapshot.refreshing = false;
+      writeSharedSnapshot(pollState.snapshot);
+    } else {
+      await pollOnce({ force: true });
+    }
+    await injectAll();
+  } catch (error) {
+    log('配置热重载失败：' + msg(error));
+  }
+  return pollState.snapshot;
+}
 
 function isPidAliveLocal(pid) {
   const n = Number(pid);
@@ -955,15 +1188,16 @@ function releasePollLock() {
 }
 
 /** 一轮完整轮询：xinput → 适配器（2.4G/有线 HID）→ 标准电量 → BLE → Phone Link。 */
-function pollOnce({ force = false } = {}) {
+function pollOnce({ force = false, bypassCache = false } = {}) {
   if (pollState.inflight) {
     if (force) pollState.again = true;
     return pollState.inflight;
   }
 
   // 跨进程共享快照与互斥：防止多个 Antigravity/Orca/DSH 实例并发读写 2.4G HID 接收器导致外设重连风暴。
+  // 手动强制刷新（bypassCache=true）跳过缓存，确保新切换的蓝牙设备能立刻扫出来。
   const shared = readSharedSnapshot();
-  if (shared) {
+  if (shared && !bypassCache) {
     const ageMs = Date.now() - Number(shared.savedAtMs);
     const minInterval = force ? FORCE_MIN_INTERVAL_MS : SHARED_CACHE_TTL_MS;
     if (ageMs >= 0 && ageMs < minInterval) {
@@ -1037,14 +1271,6 @@ function pollOnce({ force = false } = {}) {
         // 旧 daemon 不支持时忽略。
       }
 
-      // 4) 蓝牙（BLE / Fast Pair / Windows 已知电量），带 TTL 缓存。
-      try {
-        const ble = await ensureBle(force);
-        for (const d of ble) readings.push(d);
-      } catch (error) {
-        errors.push('蓝牙扫描失败：' + msg(error));
-      }
-
       // 5) Phone Link 手机（可选数据源）。
       try {
         const phone = await daemon.request('phonelink', {}, 10000);
@@ -1054,6 +1280,17 @@ function pollOnce({ force = false } = {}) {
       }
     }
 
+    // 4) 蓝牙（BLE / Fast Pair / Windows 已知电量），独立于主 daemon，即使 daemon 降级也能读到蓝牙电量。
+    try {
+      const ble = await ensureBle(force, bypassCache);
+      for (const d of ble) readings.push(d);
+    } catch (error) {
+      errors.push('蓝牙扫描失败：' + msg(error));
+    }
+
+    lastReadingsCache = readings;
+    lastErrorsCache = errors;
+    lastConfigMtimeSig = getConfigMtimeSig();
     pollState.snapshot = buildSnapshot(readings, errors, daemonVersion);
     pollState.snapshot.refreshing = false;
     pollState.lastPolledAt = Date.now();
@@ -1098,7 +1335,11 @@ function startHttpServer() {
     if (req.method === 'GET' && url === '/snapshot') {
       sendJson(200, pollState.snapshot);
     } else if (req.method === 'POST' && url === '/refresh') {
-      pollOnce({ force: true })
+      pollOnce({ force: true, bypassCache: true })
+        .then(async (snap) => { await injectAll().catch(() => {}); sendJson(200, snap); })
+        .catch((error) => sendJson(500, { ok: false, error: msg(error) }));
+    } else if (req.method === 'POST' && url === '/reload') {
+      reloadConfigAndInject()
         .then((snap) => sendJson(200, snap))
         .catch((error) => sendJson(500, { ok: false, error: msg(error) }));
     } else if (req.method === 'GET' && url === '/health') {
@@ -1109,6 +1350,10 @@ function startHttpServer() {
         daemonOk: pollState.daemonOk,
         onlineCount: pollState.snapshot.onlineCount,
         lastPolledAt: pollState.lastPolledAt,
+        bleReadings: bleCache.readings.length,
+        bleError: bleCache.error,
+        winFallbackCount: bleCache.winFallbackCount,
+        winFallbackError: bleCache.winFallbackError,
       });
     } else {
       sendJson(404, { ok: false, error: 'not found' });
@@ -1213,7 +1458,7 @@ async function cdpEvaluate(entry, expression, timeoutMs = 4000) {
 /** 收到页面 binding 回调：强制轮询一轮，并把新快照推回页面（无需页面侧 fetch）。 */
 async function handleManualRefreshBinding(entry) {
   log('收到卡片手动刷新（CDP binding 回调），强制轮询一次并推送新快照');
-  const snap = await pollOnce({ force: true }).catch((error) => ({
+  const snap = await pollOnce({ force: true, bypassCache: true }).catch((error) => ({
     ok: false,
     degraded: true,
     degradedReason: msg(error),
@@ -1373,8 +1618,11 @@ const INJECT_BODY = [
   "      host.attachShadow({ mode: 'open' });",
   "    }",
   "    if (host.nextElementSibling !== anchor) col.insertBefore(host, anchor);",
-  "    // ---- 4) 签名比对：内容没变时只保位，不重绘（手动刷新兜底标志除外）----",
+  "    // ---- 4) 单调时间戳与签名比对：绝不用旧快照覆盖新渲染，内容没变时只保位不重绘 ----",
   "    var pending = host.getAttribute('data-pb-refresh-pending') === '1';",
+  "    if (!fresh && !pending && SNAP.generatedAt && host.__pbGeneratedAt && SNAP.generatedAt < host.__pbGeneratedAt) {",
+  "      return '{\"state\":\"stale-skipped\",\"pending\":false}';",
+  "    }",
   "    var sigParts = ['v' + SNAP.generatedAt];",
   "    for (var i = 0; i < SNAP.devices.length; i++) {",
   "      var d0 = SNAP.devices[i];",
@@ -1455,34 +1703,44 @@ const INJECT_BODY = [
   "      if (snap.degraded) footParts.push('降级：devices.json');",
   "      var refreshSvg = '<svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.3\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/></svg>';",
   "      var battSvg = '<svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"2\" y=\"8\" width=\"15\" height=\"9\" rx=\"2.5\"/><path d=\"M21 11.5v2\"/><path d=\"M10.5 10l-2.5 3h3l-2.5 3\"/></svg>';",
-  "      shadow.innerHTML = [",
-  "        '<style>',",
-  "        '* { box-sizing: border-box; }',",
-  "        '.pb-card { width:100%; min-width:0; overflow:hidden; border-radius:13px; padding:9px 10px 8px;',",
-  "          'font-family:inherit; font-size:11px; color:' + P.main + '; background:' + P.bg + '; border:1px solid ' + P.bd + ';',",
-  "          'box-shadow:' + P.sh + '; backdrop-filter:blur(18px) saturate(175%); -webkit-backdrop-filter:blur(18px) saturate(175%);',",
-  "          'user-select:none; }',",
-  "        '.pb-hd { display:flex; align-items:center; justify-content:space-between; gap:6px; }',",
-  "        '.pb-title { display:inline-flex; align-items:center; gap:5px; font-weight:700; font-size:11px; color:' + P.main + '; }',",
-  "        '.pb-refresh { border:0; background:transparent; color:' + P.muted + '; width:20px; height:20px; border-radius:6px;',",
-  "          'display:grid; place-items:center; cursor:pointer; padding:0; transition:background .12s ease,color .12s ease; flex:0 0 auto; }',",
-  "        '.pb-refresh:hover { background:' + P.hover + '; color:' + P.main + '; }',",
-  "        '.pb-refresh[data-busy=\"1\"] svg { animation:pb-spin .9s linear infinite; }',",
-  "        '@keyframes pb-spin { to { transform:rotate(360deg); } }',",
-  "        '.pb-rows { display:flex; flex-direction:column; gap:7px; margin-top:7px; }',",
-  "        '.pb-item { min-width:0; }',",
-  "        '.pb-row { display:flex; align-items:center; gap:6px; min-width:0; }',",
-  "        '.pb-ico { flex:0 0 auto; font-size:12px; line-height:1; }',",
-  "        '.pb-name { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:' + P.sub + '; }',",
-  "        '.pb-val { flex:0 0 auto; font-weight:800; font-variant-numeric:tabular-nums; font-size:11px; }',",
-  "        '.pb-track { position:relative; height:5px; border-radius:999px; background:' + P.track + '; overflow:hidden; margin-top:4px; }',",
-  "        '.pb-fill { position:absolute; left:0; top:0; bottom:0; border-radius:999px; transition:width .25s ease; }',",
-  "        '.pb-low .pb-val { animation:pb-blink 1.6s ease-in-out infinite; }',",
-  "        '@keyframes pb-blink { 0%,100% { opacity:1; } 50% { opacity:.5; } }',",
-  "        '.pb-off { color:' + P.muted + '; font-size:10.5px; padding:3px 0 1px; }',",
-  "        '.pb-foot { margin-top:8px; padding-top:5px; border-top:1px solid ' + P.div + '; font-size:9.5px; color:' + P.muted + ';',",
-  "          'display:flex; justify-content:space-between; gap:6px; font-variant-numeric:tabular-nums; }',",
-  "        '</style>',",
+  "      var styleEl = shadow.getElementById('pbStyle');",
+  "      var rootEl = shadow.getElementById('pbRoot');",
+  "      var themeKey = dark ? 'dark' : 'light';",
+  "      if (!styleEl || !rootEl || host.__pbTheme !== themeKey) {",
+  "        host.__pbTheme = themeKey;",
+  "        shadow.innerHTML = [",
+  "          '<style id=\"pbStyle\">',",
+  "          '* { box-sizing: border-box; }',",
+  "          '.pb-card { width:100%; min-width:0; overflow:hidden; border-radius:13px; padding:9px 10px 8px;',",
+  "            'font-family:inherit; font-size:11px; color:' + P.main + '; background:' + P.bg + '; border:1px solid ' + P.bd + ';',",
+  "            'box-shadow:' + P.sh + '; backdrop-filter:blur(18px) saturate(175%); -webkit-backdrop-filter:blur(18px) saturate(175%);',",
+  "            'user-select:none; }',",
+  "          '.pb-hd { display:flex; align-items:center; justify-content:space-between; gap:6px; }',",
+  "          '.pb-title { display:inline-flex; align-items:center; gap:5px; font-weight:700; font-size:11px; color:' + P.main + '; }',",
+  "          '.pb-refresh { border:0; background:transparent; color:' + P.muted + '; width:20px; height:20px; border-radius:6px;',",
+  "            'display:grid; place-items:center; cursor:pointer; padding:0; transition:background .12s ease,color .12s ease; flex:0 0 auto; }',",
+  "          '.pb-refresh:hover { background:' + P.hover + '; color:' + P.main + '; }',",
+  "          '.pb-refresh[data-busy=\"1\"] svg { animation:pb-spin .9s linear infinite; }',",
+  "          '@keyframes pb-spin { to { transform:rotate(360deg); } }',",
+  "          '.pb-rows { display:flex; flex-direction:column; gap:7px; margin-top:7px; }',",
+  "          '.pb-item { min-width:0; }',",
+  "          '.pb-row { display:flex; align-items:center; gap:6px; min-width:0; }',",
+  "          '.pb-ico { flex:0 0 auto; font-size:12px; line-height:1; }',",
+  "          '.pb-name { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:' + P.sub + '; }',",
+  "          '.pb-val { flex:0 0 auto; font-weight:800; font-variant-numeric:tabular-nums; font-size:11px; }',",
+  "          '.pb-track { position:relative; height:5px; border-radius:999px; background:' + P.track + '; overflow:hidden; margin-top:4px; }',",
+  "          '.pb-fill { position:absolute; left:0; top:0; bottom:0; border-radius:999px; transition:width .25s ease; }',",
+  "          '.pb-low .pb-val { animation:pb-blink 1.6s ease-in-out infinite; }',",
+  "          '@keyframes pb-blink { 0%,100% { opacity:1; } 50% { opacity:.5; } }',",
+  "          '.pb-off { color:' + P.muted + '; font-size:10.5px; padding:3px 0 1px; }',",
+  "          '.pb-foot { margin-top:8px; padding-top:5px; border-top:1px solid ' + P.div + '; font-size:9.5px; color:' + P.muted + ';',",
+  "            'display:flex; justify-content:space-between; gap:6px; font-variant-numeric:tabular-nums; }',",
+  "          '</style>',",
+  "          '<div id=\"pbRoot\"></div>'",
+  "        ].join('');",
+  "        rootEl = shadow.getElementById('pbRoot');",
+  "      }",
+  "      rootEl.innerHTML = [",
   "        '<div class=\"pb-card\">',",
   "        '<div class=\"pb-hd\">',",
   "        '<span class=\"pb-title\">' + battSvg + '<span>外设电量</span></span>',",
@@ -1608,6 +1866,7 @@ function buildInjectScript(snapshot, port) {
 
 /** 对所有 Antigravity 主窗口页面注入一次，返回每个页面的结果。 */
 async function injectAll() {
+  syncSnapshotFromShared();
   const expression = buildInjectScript(pollState.snapshot, httpPort);
   const results = [];
   for (const port of getCdpPorts()) {
@@ -1637,14 +1896,20 @@ async function injectAll() {
   return results;
 }
 
-/** 保活循环：每 5 秒重注入（窗口重载自愈），并拾取手动刷新的 CDP 兜底标志。 */
+/** 保活循环：仅主控进程每 5 秒检查配置变更与保活注入，杜绝多实例乒乓闪烁。 */
 async function keepAliveTick() {
   try {
+    if (!acquireCdpLeaderLease()) return;
+    const curSig = getConfigMtimeSig();
+    if (lastConfigMtimeSig && curSig !== lastConfigMtimeSig) {
+      await reloadConfigAndInject();
+      return;
+    }
     const results = await injectAll();
     for (const result of results) {
       if (result.pending) {
         log('收到卡片手动刷新兜底请求（binding/HTTP 均未响应），强制轮询一次');
-        pollOnce({ force: true }).catch(() => {});
+        pollOnce({ force: true, bypassCache: true }).then(() => injectAll()).catch(() => {});
       } else if (result.state === 'error') {
         log('注入脚本页面内异常：' + (result.error || '未知'));
       }
@@ -1816,7 +2081,7 @@ function startMcpServer() {
         },
       });
     } else if (method === 'tools/call' && params && params.name === 'battery_refresh') {
-      const snap = await pollOnce({ force: true }).catch((error) => ({ ok: false, error: msg(error) }));
+      const snap = await pollOnce({ force: true, bypassCache: true }).catch((error) => ({ ok: false, error: msg(error) }));
       await injectAll();
       send({
         jsonrpc: '2.0',
@@ -1901,8 +2166,10 @@ async function main() {
     console.log(JSON.stringify(report, null, 2));
     disposeCdpSessions();
     daemon && daemon.dispose();
+    bleDaemon && bleDaemon.dispose();
     // stdout 为管道时写入是异步的：留 100ms 冲刷，避免 process.exit 截断 JSON 报告。
     setTimeout(() => process.exit(0), 100);
+    return;
   }
 
   // 常驻模式：HTTP 刷新通道 + 定时轮询 + daemon 插拔事件 + CDP 保活 + MCP stdio。
@@ -1924,15 +2191,19 @@ async function main() {
     };
   }
 
-  // 父进程 MCP 管道关闭时主动释放 daemon 并退出，避免残留孤儿进程长期抢占 HID。
+  // 父进程 MCP 管道关闭时主动释放 daemon 与主控租约并退出，避免残留孤儿进程长期抢占 HID。
   process.stdin.on('end', () => {
     releasePollLock();
+    releaseCdpLeaderLease();
     daemon && daemon.dispose();
+    bleDaemon && bleDaemon.dispose();
     process.exit(0);
   });
   process.stdin.on('close', () => {
     releasePollLock();
+    releaseCdpLeaderLease();
     daemon && daemon.dispose();
+    bleDaemon && bleDaemon.dispose();
     process.exit(0);
   });
 

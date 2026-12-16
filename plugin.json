@@ -1,6 +1,6 @@
 {
   "name": "peripheral-battery",
   "displayName": "外设电量 · Peripheral Battery Card",
-  "version": "1.0.0",
-  "description": "独立外设电量卡片（方案 1A）：复用本机 dsh-peripheral-battery 的 daemon/JS 适配器读取蓝牙与 2.4G 外设（罗技 G502、迈从 K99 V2 等）电量，定时刷新后经原生 CDP 注入 Antigravity 左侧栏「上下文/配额」卡片正上方，磨砂液态玻璃风格与下方监控卡片对齐。零外部 npm 依赖，绝不修改 agy-beautify 的任何文件。"
+  "version": "1.1.0",
+  "description": "独立外设电量卡片与可视化控制面板（方案 1A）：复用本机 dsh-peripheral-battery 的 daemon/JS 适配器与 Windows 原生 pnputil 蓝牙电量通道，读取 2.4G 与蓝牙外设电量；经原生 CDP 注入 Antigravity 左侧栏，并自带侧边可视化控制面板（管理设备显隐/改名/排序/新增/历史恢复与参数调节）。零外部 npm 依赖。"
 }
